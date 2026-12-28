@@ -1,3 +1,4 @@
+import {Command, CommanderError, Option} from 'commander';
 import type {Buffer} from 'node:buffer';
 import {createRequire} from 'node:module';
 import crypto from 'node:crypto';
@@ -88,34 +89,30 @@ function merge(
  */
 export function sync(args: string[], root = process.cwd()): number {
   let result = 0;
-  const {values, positionals} = util.parseArgs({
-    args,
-    allowPositionals: true,
-    options: {
-      source: {type: 'string'},
-      manifest: {type: 'string', default: 'tools/lastExtract.js'},
-      help: {type: 'boolean', short: 'h'},
-      review: {type: 'boolean', short: 'r'},
-      apply: {type: 'boolean', short: 'a'},
-      update: {type: 'boolean', short: 'u'},
-      diff: {type: 'boolean', short: 'd'},
-    },
-  });
-  if (values.help) {
-    process.stdout.write(`Usage: sync-extracted [--source dir] [--manifest file] [mode] [local or upstream paths...]
-Default: list upstream hash mismatches.
--d, --diff    Show upstream changes since the last sync.
--r, --review  Preview three-way merges against local files.
--a, --apply   Write merges including conflict markers to clean local files.
--u, --update  Acknowledge reviewed upstream changes in lastExtract.js.
-Set --source or NODE_SOURCE to the upstream Git checkout.\n`);
-    return 0;
+  const modes = ['diff', 'review', 'apply', 'update'] as const;
+  const program = new Command('sync-extracted')
+    .description('List upstream hash mismatches or select a synchronization mode.')
+    .argument('[paths...]', 'local or upstream file paths')
+    .addOption(new Option('--source <dir>', 'upstream Git checkout').env('NODE_SOURCE'))
+    .option('--manifest <file>', 'JSON or CommonJS manifest', 'tools/lastExtract.js')
+    .addOption(new Option('-d, --diff', 'show upstream changes since the last sync')
+      .conflicts(['review', 'apply', 'update']))
+    .addOption(new Option('-r, --review', 'preview three-way merges against local files')
+      .conflicts(['apply', 'update']))
+    .addOption(new Option('-a, --apply', 'write merges including conflict markers to clean local files')
+      .conflicts('update'))
+    .option('-u, --update', 'acknowledge reviewed upstream changes in the manifest')
+    .exitOverride()
+    .configureOutput({writeErr: () => undefined});
+  try {
+    program.parse(args, {from: 'user'});
+  } catch (err) {
+    if (err instanceof CommanderError && err.code === 'commander.helpDisplayed') return 0;
+    throw err;
   }
-
-  const modes = (['review', 'apply', 'update', 'diff'] as const).filter(key => values[key]);
-  if (modes.length > 1) throw new Error('Choose only one mode');
-  const mode = modes[0] ?? 'check';
-  const nodeRoot = path.resolve(root, values.source ?? process.env.NODE_SOURCE ?? '../../track/node');
+  const values = program.opts<{source?: string; manifest: string}>();
+  const mode = modes.find(key => program.getOptionValue(key)) ?? 'check';
+  const nodeRoot = path.resolve(root, values.source ?? '../../track/node');
   const manifest = path.resolve(root, values.manifest);
   if (!/\.(?:json|c?js)$/u.test(manifest)) {
     throw new Error('Expected a JSON or CommonJS manifest');
@@ -123,7 +120,7 @@ Set --source or NODE_SOURCE to the upstream Git checkout.\n`);
   const require = createRequire(import.meta.url);
   Reflect.deleteProperty(require.cache, manifest);
   const lastExtract: Manifest = require(manifest);
-  const selected = new Set(positionals.map(arg => {
+  const selected = new Set(program.args.map(arg => {
     const file = lastExtract.files.find(f => f.name === arg || f.local === arg);
     if (!file) throw new Error(`Unknown path: ${arg}`);
     return file;

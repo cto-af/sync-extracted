@@ -1,7 +1,7 @@
 # @cto.af/sync-extracted
 
 Review and merge changes from an upstream Git checkout into files you
-maintain locally. Requires Node.js 22 or newer and Git.
+maintain locally. Requires Node.js 22.12.0 or newer and Git.
 
 ## Setup
 
