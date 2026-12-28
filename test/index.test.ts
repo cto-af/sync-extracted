@@ -89,7 +89,12 @@ test('review, apply and acknowledge selected files', () => {
     const options = ['--manifest', 'sync.json', '--source', node];
     check(0, ...options, '--update');
     check(0, ...options);
+    assert.match(check(0, '--help'), /Usage: sync-extracted/u);
+    assert.match(check(0, '-d', 'other.js'), /diff --git/u);
+    check(2, '--unknown');
+    check(2, '--source');
     check(2, '--apply', '--review');
+    check(2, '-ud');
     check(2, 'unknown.js');
   } finally {
     fs.rmSync(root, {recursive: true, force: true});

@@ -193,6 +193,10 @@ patchedDependencies:
 importers:
 
   .:
+    dependencies:
+      commander:
+        specifier: ^15.1.0
+        version: 15.1.0
     devDependencies:
       '@cto.af/eslint-config':
         specifier: ^7.0.7

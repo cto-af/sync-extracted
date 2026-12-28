@@ -5,7 +5,6 @@
   "main": "lib/index.js",
   "exports": "./lib/index.js",
   "files": [
-    "bin/*",
     "lib/*"
   ],
   "bin": {
@@ -34,6 +33,9 @@
     "build": "typedoc && npm test && npm run lint && npm pack --dry-run",
     "prepack": "npm run ts"
   },
+  "dependencies": {
+    "commander": "^15.1.0"
+  },
   "devDependencies": {
     "@cto.af/eslint-config": "^7.0.7",
     "@cto.af/ncurc": "^0.0.4",
@@ -50,6 +52,6 @@
   },
   "packageManager": "pnpm@12.31.0",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.12.0"
   }
 }
