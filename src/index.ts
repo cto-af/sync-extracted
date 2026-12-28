@@ -1,11 +1,10 @@
-import {Command, CommanderError, Option} from 'commander';
-import type {Buffer} from 'node:buffer';
+import {type SimpleGit, simpleGit} from 'simple-git';
+import {Buffer} from 'node:buffer';
 import {createRequire} from 'node:module';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {spawnSync} from 'node:child_process';
 import util from 'node:util';
 
 interface Entry {
@@ -21,36 +20,31 @@ interface Manifest {
   files: Entry[];
 }
 
-function run(
-  args: string[],
-  cwd: string,
-  maxStatus = 0,
-  input?: Buffer
-): {status: number; stdout: Buffer} {
-  const {status, stdout, stderr, error} = spawnSync('git', args, {
-    cwd,
-    input,
-    maxBuffer: 32 * 1024 * 1024,
-  });
-  if (error) throw error;
-  if (status === null || status > maxStatus) {
-    throw new Error(`git ${args.join(' ')} failed (${status}): ${stderr}`);
-  }
-  return {status, stdout};
-}
-
 function hash(data: Buffer): string {
   return crypto.createHash('sha256').update(data)
     .digest('hex');
 }
 
-function merge(
-  file: Entry,
+// Both commands use positive exit codes for ordinary differences.
+function gitError(
+  command: 'merge-file' | 'diff',
+  {exitCode, stdErr}: {exitCode: number; stdErr: Buffer[]},
+  cause: unknown
+): Error | undefined {
+  const max = command === 'merge-file' ? 127 : 1;
+  if (exitCode >= 0 && exitCode <= max) return undefined;
+  const details = Buffer.concat(stdErr).toString()
+    .trim();
+  return new Error(`git ${command} failed (${exitCode}): ${details}`, {cause});
+}
+
+async function merge(
+  file: Entry & {local: string},
   local: Buffer,
   upstream: Buffer,
-  nodeRoot: string
-): ReturnType<typeof run> {
-  const base = run(['show', `${file.commit}:${file.name}`], nodeRoot).stdout;
+  git: SimpleGit
+): Promise<{status: number; stdout: Buffer}> {
+  const base = await git.showBuffer([`${file.commit}:${file.name}`]);
   if (hash(base) !== file.sha256) {
     throw new Error(`Recorded commit does not match baseline for ${file.name}`);
   }
@@ -61,12 +55,18 @@ function merge(
     fs.writeFileSync(path.join(dir, 'upstream'), upstream);
     // Positive exit codes up to 127 count conflicts. Git errors are negative
     // before the shell converts them to unsigned exit codes.
-    return run([
+    let status = 0;
+    const merger = simpleGit(dir, {
+      errors(error, response) {
+        status = response.exitCode;
+        return gitError('merge-file', response, error);
+      },
+    });
+    await merger.raw([
       'merge-file',
-      '-p',
       '--diff3',
       '-L',
-      file.local ?? file.name,
+      file.local,
       '-L',
       file.commit,
       '-L',
@@ -74,58 +74,57 @@ function merge(
       'local',
       'base',
       'upstream',
-    ], dir, 127);
+    ]);
+    const stdout = fs.readFileSync(path.join(dir, 'local'));
+    return {status, stdout};
   } finally {
     fs.rmSync(dir, {recursive: true, force: true});
   }
 }
 
+/** Options for synchronizing extracted files. */
+export interface SyncOptions {
+  /** Local project directory. Defaults to the working directory. */
+  root?: string;
+
+  /** Upstream checkout relative to the local project. */
+  source?: string;
+
+  /** JSON or CommonJS manifest relative to the local project. */
+  manifest?: string;
+
+  /** Operation to perform. Defaults to checking upstream hashes. */
+  mode?: 'check' | 'diff' | 'review' | 'apply' | 'update';
+
+  /** Local or upstream paths. An empty list selects all entries. */
+  paths?: readonly string[];
+}
+
 /**
  * Run the synchronizer in a consumer checkout.
- * @param args CLI arguments.
- * @param root Local project directory.
+ * @param options Project settings and requested operation.
  * @returns Zero for success or one for changes or conflicts.
- * @throws Error for invalid options, filesystem or Git failures.
+ * @throws Error for invalid paths, filesystem or Git failures.
  */
-export function sync(args: string[], root = process.cwd()): number {
+export async function sync(options: SyncOptions = {}): Promise<number> {
   let result = 0;
-  const modes = ['diff', 'review', 'apply', 'update'] as const;
-  const program = new Command('sync-extracted')
-    .description('List upstream hash mismatches or select a synchronization mode.')
-    .argument('[paths...]', 'local or upstream file paths')
-    .addOption(new Option('--source <dir>', 'upstream Git checkout').env('NODE_SOURCE'))
-    .option('--manifest <file>', 'JSON or CommonJS manifest', 'tools/lastExtract.js')
-    .addOption(new Option('-d, --diff', 'show upstream changes since the last sync')
-      .conflicts(['review', 'apply', 'update']))
-    .addOption(new Option('-r, --review', 'preview three-way merges against local files')
-      .conflicts(['apply', 'update']))
-    .addOption(new Option('-a, --apply', 'write merges including conflict markers to clean local files')
-      .conflicts('update'))
-    .option('-u, --update', 'acknowledge reviewed upstream changes in the manifest')
-    .exitOverride()
-    .configureOutput({writeErr: () => undefined});
-  try {
-    program.parse(args, {from: 'user'});
-  } catch (err) {
-    if (err instanceof CommanderError && err.code === 'commander.helpDisplayed') return 0;
-    throw err;
-  }
-  const values = program.opts<{source?: string; manifest: string}>();
-  const mode = modes.find(key => program.getOptionValue(key)) ?? 'check';
-  const nodeRoot = path.resolve(root, values.source ?? '../../track/node');
-  const manifest = path.resolve(root, values.manifest);
+  const {root = process.cwd(), mode = 'check', paths = []} = options;
+  const nodeRoot = path.resolve(root, options.source ?? '../../track/node');
+  const manifest = path.resolve(root, options.manifest ?? 'tools/lastExtract.js');
   if (!/\.(?:json|c?js)$/u.test(manifest)) {
     throw new Error('Expected a JSON or CommonJS manifest');
   }
   const require = createRequire(import.meta.url);
-  Reflect.deleteProperty(require.cache, manifest);
+  Reflect.deleteProperty(require.cache, require.resolve(manifest));
   const lastExtract: Manifest = require(manifest);
-  const selected = new Set(program.args.map(arg => {
+  const selected = new Set(paths.map(arg => {
     const file = lastExtract.files.find(f => f.name === arg || f.local === arg);
     if (!file) throw new Error(`Unknown path: ${arg}`);
     return file;
   }));
   const files = selected.size ? selected : lastExtract.files;
+  const source = simpleGit(nodeRoot);
+  const project = simpleGit(root);
   const writes = [];
   let updated = false;
   for (const file of files) {
@@ -134,7 +133,7 @@ export function sync(args: string[], root = process.cwd()): number {
       throw new Error(`Initialize ${name} with --update first`);
     }
     if (mode === 'diff') {
-      process.stdout.write(run(['diff', file.commit, '--', name], nodeRoot).stdout);
+      process.stdout.write(await source.diff([file.commit, '--', name]));
       continue;
     }
     const filename = path.join(nodeRoot, name);
@@ -148,7 +147,12 @@ export function sync(args: string[], root = process.cwd()): number {
       const destination = path.join(root, local);
       const current = fs.readFileSync(destination);
       if (digest === file.sha256) continue;
-      const {status, stdout} = merge(file, current, upstream, nodeRoot);
+      const {status, stdout} = await merge(
+        {...file, local},
+        current,
+        upstream,
+        source
+      );
       if (current.equals(stdout)) {
         process.stdout.write(`Already integrated: ${local}\n`);
         continue;
@@ -156,9 +160,16 @@ export function sync(args: string[], root = process.cwd()): number {
       process.stdout.write(`${status ? 'CONFLICT' : 'Clean merge'}: ${local}\n`);
       if (status) result = 1;
       if (mode === 'review') {
-        process.stdout.write(run(['diff', '--no-index', '--', local, '-'], root, 1, stdout).stdout);
+        const reviewer = simpleGit(root, {
+          input: () => stdout,
+          // A no-index diff exits with 1 when the files differ.
+          errors(error, response) {
+            return gitError('diff', response, error);
+          },
+        });
+        process.stdout.write(await reviewer.diff(['--no-index', '--', local, '-']));
       } else {
-        if (run(['status', '--porcelain', '--', local], root).stdout.length) {
+        if (!(await project.status(['--', local])).isClean()) {
           throw new Error(`Refusing to overwrite local changes in ${local}`);
         }
         writes.push({destination, stdout});
@@ -169,8 +180,8 @@ export function sync(args: string[], root = process.cwd()): number {
         result = 1;
         continue;
       }
-      const commit = run(['log', '-1', '--format=%H', '--', name], nodeRoot).stdout.toString().trim();
-      if (!commit || !run(['show', `${commit}:${name}`], nodeRoot).stdout.equals(upstream)) {
+      const commit = (await source.raw(['log', '-1', '--format=%H', '--', name])).trim();
+      if (!commit || !(await source.showBuffer([`${commit}:${name}`])).equals(upstream)) {
         throw new Error(`Upstream changes must be committed: ${name}`);
       }
       if (local && /^<<<<<<< /m.test(fs.readFileSync(path.join(root, local), 'utf8'))) {
