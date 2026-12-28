@@ -34,7 +34,8 @@
     "prepack": "npm run ts"
   },
   "dependencies": {
-    "commander": "^15.1.0"
+    "commander": "^15.1.0",
+    "simple-git": "^4.3.0"
   },
   "devDependencies": {
     "@cto.af/eslint-config": "^7.0.7",
